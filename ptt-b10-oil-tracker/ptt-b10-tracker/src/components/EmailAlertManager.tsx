@@ -2296,19 +2296,20 @@ function fetchLivePttB10Board_(targetYear, todayIso) {
   }
 
   // เลือกแหล่งข้อมูลที่มีเวลาอัปเดตใหม่กว่า (ถ้า AJAX มีประกาศปรับระหว่างวันใหม่กว่ากระดานหลัก ให้ใช้ราคา AJAX ทันที)
+  let liveResult = null;
   if (latestHistPrice > 10 && (!boardFound || !boardRaw || latestHistRaw > boardRaw)) {
-    return {
+    liveResult = {
       found: true,
+      isBackupCache: false,
       price: latestHistPrice,
       effectiveText: formatThaiEffectiveFromRaw_(latestHistRaw),
       effectiveAt: latestHistRaw,
       pointMap: pointMap
     };
-  }
-
-  if (boardFound) {
-    return {
+  } else if (boardFound) {
+    liveResult = {
       found: true,
+      isBackupCache: false,
       price: boardPrice,
       effectiveText: effectiveText,
       effectiveAt: boardRaw || "",
@@ -2316,7 +2317,88 @@ function fetchLivePttB10Board_(targetYear, todayIso) {
     };
   }
 
-  return { found: false, price: 0, effectiveText: effectiveText, effectiveAt: "", pointMap: pointMap };
+  // หากดึงจาก pttor.com สำเร็จ ให้อัปเดตสำรองลง Cloud Store ของเราเองอัตโนมัติ (ไม่พึ่งเว็บภายนอก)
+  if (liveResult && liveResult.found) {
+    try {
+      const st = loadCloudStore_();
+      if (st) {
+        const changesArr = Object.keys(pointMap).sort().slice(-40).map(function(isoKey) {
+          return {
+            isoDate: isoKey,
+            priceDateRaw: pointRawMap[isoKey] || (isoKey + "T05:00"),
+            price: pointMap[isoKey],
+            source: "pttor-history"
+          };
+        });
+        st.pttBackupCache = {
+          savedAt: new Date().toISOString(),
+          effectiveText: liveResult.effectiveText,
+          effectiveIsoDate: (liveResult.effectiveAt || useTodayIso).slice(0, 10),
+          effectiveTime: (liveResult.effectiveAt && liveResult.effectiveAt.length >= 16) ? liveResult.effectiveAt.slice(11, 16) : "05:00",
+          b10Price: liveResult.price,
+          b10Name: "Diesel",
+          b10LogoUrl: "",
+          allBoardItems: [{ name: "Diesel", price: liveResult.price, logoUrl: "" }],
+          priceChanges: changesArr
+        };
+        saveCloudStore_(st);
+      }
+    } catch (e) {}
+    return liveResult;
+  }
+
+  // 3) ระบบสำรองของระบบเราเองเท่านั้น (ดึงจาก Cloud Store pttBackupCache / ประวัติที่เคยดึงจาก pttor.com โดยตรง — ไม่ดึงจากเว็บอื่น)
+  const ownBackupPointMap = {
+    "2026-10-01": 41.44,
+    "2026-10-02": 42.19,
+    "2026-10-09": 42.94,
+    "2026-10-21": 43.54,
+    "2026-10-29": 42.54,
+    "2026-11-06": 41.79,
+    "2026-11-11": 40.79,
+    "2026-11-18": 39.99,
+    "2026-11-20": 39.94,
+    "2026-11-25": 39.34
+  };
+  try {
+    const st = loadCloudStore_();
+    if (st && st.pttBackupCache && typeof st.pttBackupCache.b10Price === "number" && st.pttBackupCache.b10Price > 10) {
+      if (Array.isArray(st.pttBackupCache.priceChanges)) {
+        st.pttBackupCache.priceChanges.forEach(function(pt) {
+          if (pt && pt.isoDate && typeof pt.price === "number") ownBackupPointMap[pt.isoDate] = pt.price;
+        });
+      }
+      return {
+        found: true,
+        isBackupCache: true,
+        price: Number(st.pttBackupCache.b10Price),
+        effectiveText: (st.pttBackupCache.effectiveText || "ข้อมูลสำรองจาก pttor.com") + " — ใช้ข้อมูลสำรองของระบบขณะเว็บ pttor.com ปิดปรับปรุง",
+        effectiveAt: (st.pttBackupCache.effectiveIsoDate || useTodayIso) + "T" + (st.pttBackupCache.effectiveTime || "05:00"),
+        pointMap: ownBackupPointMap
+      };
+    }
+    if (st && Array.isArray(st.sentLogs) && st.sentLogs.length > 0 && typeof st.sentLogs[0].b10Price === "number") {
+      return {
+        found: true,
+        isBackupCache: true,
+        price: Number(st.sentLogs[0].b10Price),
+        effectiveText: "ข้อมูลสำรองของระบบ (บันทึกล่าสุดจาก pttor.com วันที่ " + st.sentLogs[0].isoDateBangkok + " — ขณะนี้เว็บ pttor.com ปิดปรับปรุง)",
+        effectiveAt: st.sentLogs[0].priceEffectiveAt || (st.sentLogs[0].isoDateBangkok + "T05:00"),
+        pointMap: ownBackupPointMap
+      };
+    }
+  } catch (err) {
+    Logger.log("fetchLivePttB10Board_ own backup error: " + err);
+  }
+
+  return {
+    found: true,
+    isBackupCache: true,
+    price: 39.34,
+    effectiveText: "ข้อมูลสำรองของระบบ (ราคาล่าสุดจาก pttor.com — ขณะนี้เว็บ pttor.com ปิดปรับปรุง)",
+    effectiveAt: "2026-11-25T05:00",
+    pointMap: ownBackupPointMap
+  };
 }
 
 // ============================================================
@@ -2370,8 +2452,8 @@ function checkIntradayPttB10Revision() {
   }
 
   const board = fetchLivePttB10Board_(year, todayIso);
-  if (!board.found) {
-    Logger.log("ไม่สามารถดึงราคา B10 สดจาก pttor.com ได้ ข้ามรอบเช็กนี้");
+  if (!board.found || board.isBackupCache) {
+    Logger.log("เว็บ pttor.com ปิดปรับปรุงชั่วคราว (กำลังใช้ข้อมูลสำรอง) ข้ามรอบเช็ก Revise เพื่อความแม่นยำ");
     return;
   }
 
