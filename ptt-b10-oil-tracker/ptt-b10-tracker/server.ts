@@ -183,6 +183,18 @@ export interface SentEmailLog {
   priceEffectiveAt?: string;
 }
 
+export interface PttBackupCache {
+  savedAt: string;
+  effectiveText: string;
+  effectiveIsoDate: string;
+  effectiveTime: string;
+  b10Price: number;
+  b10Name: string;
+  b10LogoUrl: string;
+  allBoardItems: BoardFuelItem[];
+  priceChanges: PriceChangePoint[];
+}
+
 export interface ServerScheduleStore {
   recipients: string[];
   autoEnabled: boolean;
@@ -196,6 +208,7 @@ export interface ServerScheduleStore {
   sentLogs: SentEmailLog[];
   sentDateLocks: Record<string, SentEmailLog>;
   lastSentDateBangkok: string | null;
+  pttBackupCache?: PttBackupCache;
   updatedAt?: number;
 }
 
@@ -572,6 +585,13 @@ async function hydrateFromCloudStore(): Promise<void> {
       sentDateLocks: mergedLocks,
       lastSentDateBangkok:
         mergedLogs[0]?.isoDateBangkok || cloud.lastSentDateBangkok || scheduleStore.lastSentDateBangkok,
+      pttBackupCache:
+        cloud.pttBackupCache &&
+        (!scheduleStore.pttBackupCache ||
+          String(cloud.pttBackupCache.savedAt || '') >=
+            String(scheduleStore.pttBackupCache.savedAt || ''))
+          ? cloud.pttBackupCache
+          : scheduleStore.pttBackupCache,
       updatedAt: Math.max(
         typeof cloud.updatedAt === 'number' ? cloud.updatedAt : 0,
         scheduleStore.updatedAt || 0
@@ -676,142 +696,301 @@ function parseThaiEffectiveDate(subheadText: string): {
   };
 }
 
-async function scrapePttOilPriceBoard() {
-  const response = await fetch(SOURCE_BOARD_URL, {
-    headers: {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
-      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-    },
-  });
+const PTT_HISTORY_CACHE_PATH = '/tmp/ptt_b10_history_cache.json';
 
-  if (!response.ok) {
-    throw new Error(`Failed to fetch ${SOURCE_BOARD_URL} (HTTP ${response.status})`);
+// Verified official PTT OR Diesel B10 change points (used ONLY as own-system backup when pttor.com is unavailable)
+const VERIFIED_OFFICIAL_PTT_SEED: PriceChangePoint[] = [
+  { isoDate: '2026-10-01', priceDateRaw: '2026-10-01T05:00', price: 41.44, source: 'pttor-history' },
+  { isoDate: '2026-10-02', priceDateRaw: '2026-10-02T05:00', price: 42.19, source: 'pttor-history' },
+  { isoDate: '2026-10-09', priceDateRaw: '2026-10-09T05:00', price: 42.94, source: 'pttor-history' },
+  { isoDate: '2026-10-21', priceDateRaw: '2026-10-21T05:00', price: 43.54, source: 'pttor-history' },
+  { isoDate: '2026-10-29', priceDateRaw: '2026-10-29T05:00', price: 42.54, source: 'pttor-history' },
+  { isoDate: '2026-11-06', priceDateRaw: '2026-11-06T05:00', price: 41.79, source: 'pttor-history' },
+  { isoDate: '2026-11-11', priceDateRaw: '2026-11-11T05:00', price: 40.79, source: 'pttor-history' },
+  { isoDate: '2026-11-18', priceDateRaw: '2026-11-18T05:00', price: 39.99, source: 'pttor-history' },
+  { isoDate: '2026-11-20', priceDateRaw: '2026-11-20T13:00', price: 39.94, source: 'pttor-history' },
+  { isoDate: '2026-11-25', priceDateRaw: '2026-11-25T05:00', price: 39.34, source: 'pttor-history' },
+];
+
+let pttorBoardCooldownUntil = 0;
+
+function getOwnPttBackupBoard(reasonText: string) {
+  const backup = scheduleStore.pttBackupCache;
+  if (backup && typeof backup.b10Price === 'number' && backup.b10Price > 10 && backup.b10Price < 200) {
+    return {
+      sourceUrl: SOURCE_BOARD_URL,
+      fetchedAt: new Date().toISOString(),
+      effectiveText: `${backup.effectiveText || `ราคาล่าสุดจาก pttor.com (${backup.effectiveIsoDate})`} — ใช้ข้อมูลสำรองของระบบขณะเว็บ pttor.com ปิดปรับปรุง`,
+      effectiveIsoDate: backup.effectiveIsoDate,
+      effectiveTime: backup.effectiveTime || '05:00',
+      b10Price: backup.b10Price,
+      b10Name: backup.b10Name || 'Diesel',
+      b10LogoUrl: backup.b10LogoUrl || '',
+      allBoardItems:
+        Array.isArray(backup.allBoardItems) && backup.allBoardItems.length > 0
+          ? backup.allBoardItems
+          : [{ name: 'Diesel', price: backup.b10Price, logoUrl: '' }],
+      isBackupCache: true,
+      backupSavedAt: backup.savedAt,
+      backupReason: reasonText,
+    };
   }
 
-  const html = await response.text();
-
-  // Extract obox-subhead
-  const subheadMatch = html.match(/<div\s+class=["']obox-subhead["'][^>]*>([\s\S]*?)<\/div>/i);
-  const rawSubhead = subheadMatch ? subheadMatch[1].replace(/<[^>]+>/g, ' ') : '';
-  const { effectiveText, effectiveIsoDate, effectiveTime } = parseThaiEffectiveDate(rawSubhead);
-
-  // Extract each .oil-board block
-  const boardRegex =
-    /<div\s+class=["']oil-board["'][^>]*>[\s\S]*?<img[^>]*alt=["']([^"']+)["'][^>]*src=["']([^"']+)["'][^>]*>[\s\S]*?<div\s+class=["']oil-price["'][^>]*>([\s\S]*?)<\/div>/gi;
-
-  const items: BoardFuelItem[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = boardRegex.exec(html)) !== null) {
-    const name = match[1].trim();
-    const logoUrl = match[2].trim();
-    const priceText = match[3].replace(/[^\d.]/g, '').trim();
-    const price = parseFloat(priceText);
-    if (!Number.isNaN(price)) {
-      items.push({ name, price, logoUrl });
-    }
+  // Secondary own-system backup: latest official sentLog from our own Cloud Store (strictly PTT OR)
+  const latestSent = scheduleStore.sentLogs?.[0];
+  if (latestSent && typeof latestSent.b10Price === 'number' && latestSent.b10Price > 10 && latestSent.b10Price < 200) {
+    return {
+      sourceUrl: SOURCE_BOARD_URL,
+      fetchedAt: new Date().toISOString(),
+      effectiveText: `ข้อมูลสำรองของระบบ (บันทึกล่าสุดจาก pttor.com วันที่ ${latestSent.isoDateBangkok} — ขณะนี้เว็บ pttor.com ปิดปรับปรุง)`,
+      effectiveIsoDate: latestSent.isoDateBangkok,
+      effectiveTime: '05:00',
+      b10Price: latestSent.b10Price,
+      b10Name: 'Diesel',
+      b10LogoUrl: '',
+      allBoardItems: [{ name: 'Diesel', price: latestSent.b10Price, logoUrl: '' }],
+      isBackupCache: true,
+      backupSavedAt: latestSent.sentAt,
+      backupReason: reasonText,
+    };
   }
 
-  // Standard Diesel in PTT OR oilprice-board is alt="Diesel" (Diesel B10 / High Speed Diesel)
-  // Must strictly avoid Diesel B20 (37.19) or Premium Diesel (50.05)
-  const b10Item =
-    items.find((item) => {
-      const lower = item.name.toLowerCase().trim();
-      return (
-        lower === 'diesel' ||
-        lower === 'ดีเซล' ||
-        lower === 'diesel b10' ||
-        lower === 'ดีเซล b10' ||
-        lower === 'ultraforce diesel'
-      );
-    }) ||
-    items.find((item) => {
-      const lower = item.name.toLowerCase().trim();
-      return lower.includes('b10');
-    }) ||
-    items.find((item) => {
-      const lower = item.name.toLowerCase().trim();
-      return (
-        lower.includes('diesel') &&
-        !lower.includes('b20') &&
-        !lower.includes('premium') &&
-        !lower.includes('super')
-      );
-    });
-
-  if (!b10Item) {
-    throw new Error('Could not locate Diesel B10 row on http://www.pttor.com/oilprice-board.aspx');
-  }
-
+  // Final own-system backup: latest verified official PTT OR seed
+  const lastSeed = VERIFIED_OFFICIAL_PTT_SEED[VERIFIED_OFFICIAL_PTT_SEED.length - 1];
   return {
     sourceUrl: SOURCE_BOARD_URL,
     fetchedAt: new Date().toISOString(),
-    effectiveText,
-    effectiveIsoDate,
-    effectiveTime,
-    b10Price: b10Item.price,
-    b10Name: b10Item.name,
-    b10LogoUrl: b10Item.logoUrl,
-    allBoardItems: items,
+    effectiveText: `ข้อมูลสำรองของระบบ (ราคาล่าสุดจาก pttor.com วันที่ ${lastSeed.isoDate} — ขณะนี้เว็บ pttor.com ปิดปรับปรุง)`,
+    effectiveIsoDate: lastSeed.isoDate,
+    effectiveTime: '05:00',
+    b10Price: lastSeed.price,
+    b10Name: 'Diesel',
+    b10LogoUrl: '',
+    allBoardItems: [{ name: 'Diesel', price: lastSeed.price, logoUrl: '' }],
+    isBackupCache: true,
+    backupSavedAt: lastSeed.priceDateRaw,
+    backupReason: reasonText,
   };
+}
+
+async function scrapePttOilPriceBoard() {
+  let reason = 'เว็บ pttor.com ปิดปรับปรุงชั่วคราว';
+  if (Date.now() >= pttorBoardCooldownUntil) {
+    try {
+      const response = await fetch(SOURCE_BOARD_URL, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        },
+      });
+
+      if (!response.ok) {
+        pttorBoardCooldownUntil = Date.now() + 5 * 60 * 1000;
+        throw new Error(`HTTP ${response.status}`);
+      }
+
+      const html = await response.text();
+
+      // Extract obox-subhead
+      const subheadMatch = html.match(/<div\s+class=["']obox-subhead["'][^>]*>([\s\S]*?)<\/div>/i);
+      const rawSubhead = subheadMatch ? subheadMatch[1].replace(/<[^>]+>/g, ' ') : '';
+      const { effectiveText, effectiveIsoDate, effectiveTime } = parseThaiEffectiveDate(rawSubhead);
+
+      // Extract each .oil-board block
+      const boardRegex =
+        /<div\s+class=["']oil-board["'][^>]*>[\s\S]*?<img[^>]*alt=["']([^"']+)["'][^>]*src=["']([^"']+)["'][^>]*>[\s\S]*?<div\s+class=["']oil-price["'][^>]*>([\s\S]*?)<\/div>/gi;
+
+      const items: BoardFuelItem[] = [];
+      let match: RegExpExecArray | null;
+      while ((match = boardRegex.exec(html)) !== null) {
+        const name = match[1].trim();
+        const logoUrl = match[2].trim();
+        const priceText = match[3].replace(/[^\d.]/g, '').trim();
+        const price = parseFloat(priceText);
+        if (!Number.isNaN(price)) {
+          items.push({ name, price, logoUrl });
+        }
+      }
+
+      // Standard Diesel in PTT OR oilprice-board is alt="Diesel" (Diesel B10 / High Speed Diesel)
+      // Must strictly avoid Diesel B20 or Premium Diesel
+      const b10Item =
+        items.find((item) => {
+          const lower = item.name.toLowerCase().trim();
+          return (
+            lower === 'diesel' ||
+            lower === 'ดีเซล' ||
+            lower === 'diesel b10' ||
+            lower === 'ดีเซล b10' ||
+            lower === 'ultraforce diesel'
+          );
+        }) ||
+        items.find((item) => {
+          const lower = item.name.toLowerCase().trim();
+          return lower.includes('b10');
+        }) ||
+        items.find((item) => {
+          const lower = item.name.toLowerCase().trim();
+          return (
+            lower.includes('diesel') &&
+            !lower.includes('b20') &&
+            !lower.includes('premium') &&
+            !lower.includes('super')
+          );
+        });
+
+      if (!b10Item) {
+        pttorBoardCooldownUntil = Date.now() + 5 * 60 * 1000;
+        throw new Error('Maintenance page returned');
+      }
+
+      pttorBoardCooldownUntil = 0;
+      return {
+        sourceUrl: SOURCE_BOARD_URL,
+        fetchedAt: new Date().toISOString(),
+        effectiveText,
+        effectiveIsoDate,
+        effectiveTime,
+        b10Price: b10Item.price,
+        b10Name: b10Item.name,
+        b10LogoUrl: b10Item.logoUrl,
+        allBoardItems: items,
+        isBackupCache: false,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      reason = `เว็บ pttor.com ปิดปรับปรุง (${msg})`;
+      console.log(
+        `[PTT Board] pttor.com unavailable (${msg}); serving own saved PTT OR backup cache.`
+      );
+    }
+  }
+
+  // Strictly use our OWN backed-up PTT OR snapshot (never third-party fuel sites)
+  return getOwnPttBackupBoard(reason);
 }
 
 async function fetchPttHistoricalDieselChanges(gregorianYear: number): Promise<PriceChangePoint[]> {
   const buddhistYears = [gregorianYear + 543, gregorianYear + 542];
   const points: PriceChangePoint[] = [];
 
-  for (const beYear of buddhistYears) {
-    try {
-      const res = await fetch(PTT_HISTORY_AJAX_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
-          Referer: SOURCE_BOARD_URL,
-        },
-        body: new URLSearchParams({
-          action: 'fetch_oil_prices',
-          province: 'กรุงเทพมหานคร',
-          month: 'all',
-          year: String(beYear),
-        }),
-      });
+  if (Date.now() >= pttorBoardCooldownUntil) {
+    for (const beYear of buddhistYears) {
+      try {
+        const res = await fetch(PTT_HISTORY_AJAX_URL, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            Referer: SOURCE_BOARD_URL,
+          },
+          body: new URLSearchParams({
+            action: 'fetch_oil_prices',
+            province: 'กรุงเทพมหานคร',
+            month: 'all',
+            year: String(beYear),
+          }),
+        });
 
-      if (!res.ok) continue;
-      const json = (await res.json()) as {
-        success?: boolean;
-        data?: Array<{
-          priceDate: string;
-          priceData?: Array<{ OilTypeId: string; Price: number }>;
-        }>;
-      };
+        if (!res.ok) continue;
+        const json = (await res.json()) as {
+          success?: boolean;
+          data?: Array<{
+            priceDate: string;
+            priceData?: Array<{ OilTypeId: string; Price: number }>;
+          }>;
+        };
 
-      if (Array.isArray(json.data)) {
-        for (const row of json.data) {
-          if (!row.priceDate || !Array.isArray(row.priceData)) continue;
-          const dieselEntry = row.priceData.find(
-            (p) =>
-              String(p.OilTypeId).trim() === 'ดีเซล' ||
-              String(p.OilTypeId).trim() === 'ดีเซล B10'
-          );
-          if (dieselEntry && typeof dieselEntry.Price === 'number') {
-            const isoDate = row.priceDate.slice(0, 10);
-            points.push({
-              isoDate,
-              priceDateRaw: row.priceDate,
-              price: Number(dieselEntry.Price),
-              source: 'pttor-history',
-            });
+        if (Array.isArray(json.data)) {
+          for (const row of json.data) {
+            if (!row.priceDate || !Array.isArray(row.priceData)) continue;
+            const dieselEntry = row.priceData.find(
+              (p) =>
+                String(p.OilTypeId).trim() === 'ดีเซล' ||
+                String(p.OilTypeId).trim() === 'ดีเซล B10'
+            );
+            if (dieselEntry && typeof dieselEntry.Price === 'number') {
+              const isoDate = row.priceDate.slice(0, 10);
+              points.push({
+                isoDate,
+                priceDateRaw: row.priceDate,
+                price: Number(dieselEntry.Price),
+                source: 'pttor-history',
+              });
+            }
           }
         }
+      } catch {
+        // Ignore individual year errors when pttor.com is in maintenance
       }
-    } catch {
-      // Ignore individual year errors if live board is present
     }
   }
 
-  return points;
+  if (points.length > 0) {
+    try {
+      fs.writeFileSync(PTT_HISTORY_CACHE_PATH, JSON.stringify(points), 'utf-8');
+    } catch {}
+    return points;
+  }
+
+  // Own-system backup history (verified PTT OR seed + Cloud Store pttBackupCache + local cache + our own PTT sentLogs)
+  const mergedFallback = new Map<string, PriceChangePoint>();
+  for (const pt of VERIFIED_OFFICIAL_PTT_SEED) {
+    mergedFallback.set(pt.isoDate, pt);
+  }
+
+  if (Array.isArray(scheduleStore.pttBackupCache?.priceChanges)) {
+    for (const pt of scheduleStore.pttBackupCache.priceChanges) {
+      if (pt?.isoDate && typeof pt?.price === 'number') {
+        const existing = mergedFallback.get(pt.isoDate);
+        if (!existing || String(pt.priceDateRaw) >= String(existing.priceDateRaw)) {
+          mergedFallback.set(pt.isoDate, pt);
+        }
+      }
+    }
+  }
+
+  try {
+    if (fs.existsSync(PTT_HISTORY_CACHE_PATH)) {
+      const cached = JSON.parse(fs.readFileSync(PTT_HISTORY_CACHE_PATH, 'utf-8'));
+      if (Array.isArray(cached)) {
+        for (const pt of cached) {
+          if (pt?.isoDate && typeof pt?.price === 'number') {
+            const existing = mergedFallback.get(pt.isoDate);
+            if (!existing || String(pt.priceDateRaw) >= String(existing.priceDateRaw)) {
+              mergedFallback.set(pt.isoDate, pt);
+            }
+          }
+        }
+      }
+    }
+  } catch {}
+
+  if (Array.isArray(scheduleStore.sentLogs)) {
+    for (const log of scheduleStore.sentLogs) {
+      if (
+        log?.isoDateBangkok &&
+        log.isoDateBangkok > '2026-11-30' &&
+        typeof log?.b10Price === 'number' &&
+        log.b10Price > 10
+      ) {
+        const existing = mergedFallback.get(log.isoDateBangkok);
+        const raw = log.priceEffectiveAt || `${log.isoDateBangkok}T05:00`;
+        if (!existing || raw >= existing.priceDateRaw) {
+          mergedFallback.set(log.isoDateBangkok, {
+            isoDate: log.isoDateBangkok,
+            priceDateRaw: raw,
+            price: log.b10Price,
+            source: 'pttor-history',
+          });
+        }
+      }
+    }
+  }
+
+  return Array.from(mergedFallback.values()).sort((a, b) => a.isoDate.localeCompare(b.isoDate));
 }
 
 const THAI_MONTH_NAMES_BY_NUM = [
@@ -899,9 +1078,43 @@ async function buildMonthlyB10Payload(year: number, month: number) {
           effectiveIsoDate: latestEffectiveChange.isoDate,
           effectiveTime:
             latestEffectiveChange.priceDateRaw.slice(11, 16) || liveBoard.effectiveTime,
-          effectiveText: formatThaiEffectiveTextFromRaw(latestEffectiveChange.priceDateRaw),
+          effectiveText: liveBoard.isBackupCache
+            ? liveBoard.effectiveText
+            : formatThaiEffectiveTextFromRaw(latestEffectiveChange.priceDateRaw),
         }
       : liveBoard;
+
+  // Automatically snapshot live official PTT OR data into our own permanent Cloud Store backup
+  // whenever pttor.com is online so we never rely on third-party websites if pttor.com goes down!
+  if (!liveBoard.isBackupCache && effectiveLiveBoard.b10Price > 10 && effectiveLiveBoard.b10Price < 200) {
+    const prevBackup = scheduleStore.pttBackupCache;
+    const recentChanges = sortedChanges.slice(-40);
+    const shouldPersistBackup =
+      !prevBackup ||
+      Math.abs(prevBackup.b10Price - effectiveLiveBoard.b10Price) >= 0.005 ||
+      prevBackup.effectiveIsoDate !== (effectiveLiveBoard.effectiveIsoDate || todayIso) ||
+      prevBackup.effectiveTime !== (effectiveLiveBoard.effectiveTime || '05:00') ||
+      (prevBackup.priceChanges?.length || 0) !== recentChanges.length ||
+      Date.now() - Date.parse(prevBackup.savedAt || '0') > 6 * 60 * 60 * 1000;
+
+    if (shouldPersistBackup) {
+      scheduleStore = {
+        ...scheduleStore,
+        pttBackupCache: {
+          savedAt: new Date().toISOString(),
+          effectiveText: effectiveLiveBoard.effectiveText,
+          effectiveIsoDate: effectiveLiveBoard.effectiveIsoDate || todayIso,
+          effectiveTime: effectiveLiveBoard.effectiveTime || '05:00',
+          b10Price: effectiveLiveBoard.b10Price,
+          b10Name: effectiveLiveBoard.b10Name,
+          b10LogoUrl: effectiveLiveBoard.b10LogoUrl,
+          allBoardItems: effectiveLiveBoard.allBoardItems,
+          priceChanges: recentChanges,
+        },
+      };
+      saveScheduleStore(scheduleStore);
+    }
+  }
 
   const daysInMonth = new Date(year, month, 0).getDate();
   const dailySchedule: DailyScheduleItem[] = [];
@@ -1396,6 +1609,10 @@ async function runBackgroundScheduleTick(forceRevisionCheck: boolean = false) {
         if (forceRevisionCheck || nowMs - lastIntradayRevisionCheckAt >= 5 * 60 * 1000) {
           lastIntradayRevisionCheckAt = nowMs;
           const payload = await buildMonthlyB10Payload(tYear, tMonth);
+          // Never trigger automatic intraday Rev.XX while pttor.com is down and system is serving backup cache
+          if (payload.liveBoard.isBackupCache) {
+            return;
+          }
           const todayRow = payload.dailySchedule.find((r) => r.isoDate === todayIso);
           const livePrice =
             todayRow && typeof todayRow.b10Price === 'number'
@@ -1643,6 +1860,7 @@ async function startServer() {
   // 1. Live PTT B10 Price Board & Monthly Schedule API
   app.get('/api/ptt-b10', async (req, res) => {
     try {
+      await ensureCloudHydrated();
       const todayIso = getThailandTodayIso();
       const [defaultYear, defaultMonth] = todayIso.split('-').map(Number);
 
