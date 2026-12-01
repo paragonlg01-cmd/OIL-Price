@@ -58,6 +58,9 @@ interface LiveBoardData {
   b10Price: number;
   b10Name: string;
   b10LogoUrl: string;
+  isBackupCache?: boolean;
+  backupSavedAt?: string;
+  backupReason?: string;
 }
 
 interface ApiResponse {
@@ -529,6 +532,7 @@ export default function App() {
   const [isDownloadingZip, setIsDownloadingZip] = useState(false);
   const [copiedAppCode, setCopiedAppCode] = useState(false);
   const [copiedEmailManagerCode, setCopiedEmailManagerCode] = useState(false);
+  const [copiedServerCode, setCopiedServerCode] = useState(false);
 
   const handleDownloadZip = async () => {
     try {
@@ -588,6 +592,19 @@ export default function App() {
     }
   };
 
+  const handleCopyServerTs = async () => {
+    try {
+      const res = await fetch('/api/download-server-ts');
+      if (!res.ok) return;
+      const text = await res.text();
+      await navigator.clipboard.writeText(text);
+      setCopiedServerCode(true);
+      setTimeout(() => setCopiedServerCode(false), 4000);
+    } catch {
+      // ignore
+    }
+  };
+
   const hasOverrides = Object.keys(customOverrides).length > 0;
 
   return (
@@ -615,6 +632,25 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+          <button
+            type="button"
+            onClick={handleCopyServerTs}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            title="คัดลอกโค้ด server.ts (รองรับ Cloud Store ถาวรบน Google) ไปวางใน GitHub"
+          >
+            {copiedServerCode ? (
+              <>
+                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                <span className="text-emerald-700">คัดลอก server.ts แล้ว!</span>
+              </>
+            ) : (
+              <>
+                <Copy className="w-3.5 h-3.5 text-amber-700" />
+                <span>คัดลอกโค้ด server.ts (วางใน GitHub)</span>
+              </>
+            )}
+          </button>
+
           <button
             type="button"
             onClick={handleCopyEmailManagerTsx}
@@ -947,6 +983,30 @@ export default function App() {
               className="px-3 py-1.5 text-xs font-semibold bg-red-600 text-white rounded-lg hover:bg-red-700 whitespace-nowrap shrink-0 cursor-pointer"
             >
               ลองอีกครั้ง
+            </button>
+          </div>
+        )}
+
+        {/* Own-System Backup Notice when pttor.com is temporarily under maintenance */}
+        {!error && data?.liveBoard?.isBackupCache && (
+          <div className="no-print mb-6 p-4 bg-amber-50 border border-amber-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-amber-950">
+            <div className="flex items-start gap-3 text-sm">
+              <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-semibold text-amber-900">
+                  ขณะนี้เว็บ pttor.com ปิดปรับปรุงชั่วคราว — ระบบกำลังแสดงข้อมูลสำรองจาก ปตท. ที่บันทึกล่าสุดในระบบนี้
+                </p>
+                <p className="text-xs text-amber-800 mt-0.5">
+                  ข้อมูลนี้เป็นราคาที่ระบบสำรองไว้จาก pttor.com โดยตรง (ไม่ได้ดึงจากเว็บอื่น) หากมีการประกาศปรับราคาระหว่างที่เว็บ ปตท. ปิดปรับปรุง สามารถคลิกแก้ไขตัวเลขในตารางด้วยตนเองได้ทันที และระบบจะซิงก์กลับอัตโนมัติเมื่อ pttor.com ใช้งานได้ปกติ
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => fetchBoardData(selectedYear, selectedMonth)}
+              className="px-3 py-1.5 text-xs font-semibold bg-amber-600 text-white rounded-lg hover:bg-amber-700 whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-center"
+            >
+              เช็ก pttor.com อีกครั้ง
             </button>
           </div>
         )}
