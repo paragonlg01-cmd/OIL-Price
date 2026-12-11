@@ -421,14 +421,58 @@ function buildCompactCloudPayload(store: ServerScheduleStore) {
     defaultEvPrice: store.defaultEvPrice,
     customSubject: store.customSubject,
     customOverrides: store.customOverrides || {},
-    sentLogs: deduplicateAndSortSentLogs(store.sentLogs || []).slice(0, 30),
+    sentLogs: deduplicateAndSortSentLogs(store.sentLogs || []).slice(0, 60),
     lastSentDateBangkok: store.lastSentDateBangkok || null,
+    ...(store.pttBackupCache
+      ? {
+          pttBackupCache: {
+            savedAt: store.pttBackupCache.savedAt,
+            effectiveText: store.pttBackupCache.effectiveText,
+            effectiveIsoDate: store.pttBackupCache.effectiveIsoDate,
+            effectiveTime: store.pttBackupCache.effectiveTime,
+            b10Price: store.pttBackupCache.b10Price,
+            b10Name: store.pttBackupCache.b10Name,
+            b10LogoUrl: '',
+            allBoardItems: [{ name: 'Diesel', price: store.pttBackupCache.b10Price, logoUrl: '' }],
+            priceChanges: (store.pttBackupCache.priceChanges || []).slice(-40),
+          },
+        }
+      : {}),
     updatedAt: store.updatedAt || Date.now(),
   };
 }
 
 let cloudPushInFlight = false;
 let cloudPushQueuedStore: ServerScheduleStore | null = null;
+let lastCloudHydrateAt = 0;
+
+async function fetchCloudStoreSnapshot(): Promise<{
+  ok: boolean;
+  hasData?: boolean;
+  store?: Partial<ServerScheduleStore> | null;
+}> {
+  const url = getCloudStoreUrl();
+  if (!url) return { ok: false };
+  try {
+    const sep = url.includes('?') ? '&' : '?';
+    const fetchUrl = `${url}${sep}secret=${encodeURIComponent(getCloudStoreSecret())}`;
+    const res = await fetch(fetchUrl, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) return { ok: false };
+    const data = (await res.json()) as {
+      success?: boolean;
+      hasData?: boolean;
+      store?: Partial<ServerScheduleStore> | null;
+    };
+    if (!data?.success) return { ok: false };
+    return { ok: true, hasData: data.hasData, store: data.store };
+  } catch {
+    return { ok: false };
+  }
+}
 
 async function pushToCloudStore(store: ServerScheduleStore): Promise<void> {
   const url = getCloudStoreUrl();
@@ -441,13 +485,45 @@ async function pushToCloudStore(store: ServerScheduleStore): Promise<void> {
 
   cloudPushInFlight = true;
   try {
+    // CRITICAL SAFETY MERGE: Always pull and union sentLogs from Cloud Store before pushing
+    // so Render can NEVER accidentally erase an email log written directly by Google Apps Script!
+    let storeToPush = store;
+    const snap = await fetchCloudStoreSnapshot();
+    if (snap.ok && snap.hasData && snap.store && Array.isArray(snap.store.sentLogs)) {
+      const mergedLogs = deduplicateAndSortSentLogs([
+        ...(store.sentLogs || []),
+        ...snap.store.sentLogs,
+      ]).slice(0, 60);
+      if (mergedLogs.length !== (store.sentLogs || []).length) {
+        const updatedLocks: Record<string, SentEmailLog> = { ...(scheduleStore.sentDateLocks || {}) };
+        for (const l of mergedLogs) {
+          if (l?.isoDateBangkok) updatedLocks[l.isoDateBangkok] = l;
+        }
+        storeToPush = {
+          ...store,
+          sentLogs: mergedLogs,
+          sentDateLocks: updatedLocks,
+          lastSentDateBangkok: mergedLogs[0]?.isoDateBangkok || store.lastSentDateBangkok,
+        };
+        scheduleStore = {
+          ...scheduleStore,
+          sentLogs: mergedLogs,
+          sentDateLocks: updatedLocks,
+          lastSentDateBangkok: mergedLogs[0]?.isoDateBangkok || scheduleStore.lastSentDateBangkok,
+        };
+        try {
+          fs.writeFileSync(SCHEDULE_STORE_PATH, JSON.stringify(scheduleStore, null, 2), 'utf-8');
+        } catch {}
+      }
+    }
+
     const res = await fetch(url, {
       method: 'POST',
       redirect: 'follow',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: JSON.stringify({
         secret: getCloudStoreSecret(),
-        store: buildCompactCloudPayload(store),
+        store: buildCompactCloudPayload(storeToPush),
       }),
       signal: AbortSignal.timeout(15000),
     });
@@ -458,6 +534,7 @@ async function pushToCloudStore(store: ServerScheduleStore): Promise<void> {
       try {
         const json = JSON.parse(text);
         if (json?.success) {
+          lastCloudHydrateAt = Date.now();
           console.log('[CloudStore] Synced settings permanently to Google Apps Script');
         } else {
           console.warn('[CloudStore] Push rejected:', json?.error || text.slice(0, 120));
@@ -480,6 +557,7 @@ async function pushToCloudStore(store: ServerScheduleStore): Promise<void> {
 
 let cloudHydrationPromise: Promise<void> | null = null;
 let cloudHydratedOnce = false;
+const CLOUD_REFRESH_TTL_MS = 2 * 60 * 1000;
 
 async function hydrateFromCloudStore(): Promise<void> {
   const url = getCloudStoreUrl();
@@ -489,62 +567,50 @@ async function hydrateFromCloudStore(): Promise<void> {
   }
 
   try {
-    const sep = url.includes('?') ? '&' : '?';
-    const fetchUrl = `${url}${sep}secret=${encodeURIComponent(getCloudStoreSecret())}`;
-    const res = await fetch(fetchUrl, {
-      method: 'GET',
-      redirect: 'follow',
-      signal: AbortSignal.timeout(15000),
-    });
-
-    if (!res.ok) {
-      console.warn(`[CloudStore] Hydration HTTP ${res.status}`);
+    const snap = await fetchCloudStoreSnapshot();
+    if (!snap.ok) {
       return;
     }
 
-    const data = (await res.json()) as {
-      success?: boolean;
-      hasData?: boolean;
-      store?: Partial<ServerScheduleStore> | null;
-      error?: string;
-    };
-
-    if (!data?.success) {
-      console.warn('[CloudStore] Hydration unauthorized or failed:', data?.error);
-      return;
-    }
-
-    if (!data.hasData || !data.store) {
+    if (!snap.hasData || !snap.store) {
       console.log('[CloudStore] Empty cloud store detected — seeding current settings...');
       await pushToCloudStore(scheduleStore);
       return;
     }
 
-    const cloud = data.store;
-    const cloudRecipients = Array.isArray(cloud.recipients)
-      ? Array.from(
-          new Set(
-            cloud.recipients
-              .map((r) => String(r || '').trim())
-              .filter((r) => r && r.toLowerCase() !== 'paragon.lg01@gmail.com')
-          )
-        )
-      : scheduleStore.recipients;
+    const cloud = snap.store;
+    const isFirstBootHydration = !cloudHydratedOnce;
+    const cloudUpdatedAt = typeof cloud.updatedAt === 'number' ? cloud.updatedAt : 0;
+    const localUpdatedAt = scheduleStore.updatedAt || 0;
+    const shouldAdoptCloudConfig = isFirstBootHydration || cloudUpdatedAt > localUpdatedAt;
 
-    const cloudDays = Array.isArray(cloud.scheduledDays)
-      ? Array.from(
-          new Set(
-            cloud.scheduledDays
-              .map((d) => Number(d))
-              .filter((d) => Number.isInteger(d) && d >= 1 && d <= 31)
+    const cloudRecipients =
+      shouldAdoptCloudConfig && Array.isArray(cloud.recipients)
+        ? Array.from(
+            new Set(
+              cloud.recipients
+                .map((r) => String(r || '').trim())
+                .filter((r) => r && r.toLowerCase() !== 'paragon.lg01@gmail.com')
+            )
           )
-        ).sort((a, b) => a - b)
-      : scheduleStore.scheduledDays;
+        : scheduleStore.recipients;
 
+    const cloudDays =
+      shouldAdoptCloudConfig && Array.isArray(cloud.scheduledDays)
+        ? Array.from(
+            new Set(
+              cloud.scheduledDays
+                .map((d) => Number(d))
+                .filter((d) => Number.isInteger(d) && d >= 1 && d <= 31)
+            )
+          ).sort((a, b) => a - b)
+        : scheduleStore.scheduledDays;
+
+    // Always union sentLogs from Cloud Store so direct Google Apps Script sends appear on Render immediately
     const mergedLogs = deduplicateAndSortSentLogs([
       ...(Array.isArray(cloud.sentLogs) ? cloud.sentLogs : []),
       ...scheduleStore.sentLogs,
-    ]);
+    ]).slice(0, 60);
     const mergedLocks: Record<string, SentEmailLog> = { ...(scheduleStore.sentDateLocks || {}) };
     for (const log of mergedLogs) {
       if (log?.isoDateBangkok) {
@@ -555,30 +621,33 @@ async function hydrateFromCloudStore(): Promise<void> {
     scheduleStore = {
       ...scheduleStore,
       recipients: cloudRecipients,
-      autoEnabled: typeof cloud.autoEnabled === 'boolean' ? cloud.autoEnabled : scheduleStore.autoEnabled,
+      autoEnabled:
+        shouldAdoptCloudConfig && typeof cloud.autoEnabled === 'boolean'
+          ? cloud.autoEnabled
+          : scheduleStore.autoEnabled,
       triggerMode:
-        typeof cloud.triggerMode === 'string'
+        shouldAdoptCloudConfig && typeof cloud.triggerMode === 'string'
           ? (cloud.triggerMode as AutoTriggerMode)
           : scheduleStore.triggerMode,
       scheduledDays: cloudDays,
       includeEndOfMonth:
-        typeof cloud.includeEndOfMonth === 'boolean'
+        shouldAdoptCloudConfig && typeof cloud.includeEndOfMonth === 'boolean'
           ? cloud.includeEndOfMonth
           : scheduleStore.includeEndOfMonth,
       scheduledTime:
-        typeof cloud.scheduledTime === 'string' && cloud.scheduledTime
+        shouldAdoptCloudConfig && typeof cloud.scheduledTime === 'string' && cloud.scheduledTime
           ? cloud.scheduledTime
           : scheduleStore.scheduledTime,
       defaultEvPrice:
-        typeof cloud.defaultEvPrice === 'string' && cloud.defaultEvPrice
+        shouldAdoptCloudConfig && typeof cloud.defaultEvPrice === 'string' && cloud.defaultEvPrice
           ? cloud.defaultEvPrice
           : scheduleStore.defaultEvPrice,
       customSubject:
-        typeof cloud.customSubject === 'string' && cloud.customSubject
+        shouldAdoptCloudConfig && typeof cloud.customSubject === 'string' && cloud.customSubject
           ? cloud.customSubject
           : scheduleStore.customSubject,
       customOverrides:
-        cloud.customOverrides && typeof cloud.customOverrides === 'object'
+        shouldAdoptCloudConfig && cloud.customOverrides && typeof cloud.customOverrides === 'object'
           ? cloud.customOverrides
           : scheduleStore.customOverrides,
       sentLogs: mergedLogs,
@@ -592,16 +661,16 @@ async function hydrateFromCloudStore(): Promise<void> {
             String(scheduleStore.pttBackupCache.savedAt || ''))
           ? cloud.pttBackupCache
           : scheduleStore.pttBackupCache,
-      updatedAt: Math.max(
-        typeof cloud.updatedAt === 'number' ? cloud.updatedAt : 0,
-        scheduleStore.updatedAt || 0
-      ),
+      updatedAt: Math.max(cloudUpdatedAt, localUpdatedAt),
     };
 
     saveScheduleStore(scheduleStore, { skipCloudPush: true });
-    console.log(
-      `[CloudStore] Hydrated from Google Apps Script (${scheduleStore.recipients.length} recipients, days: ${JSON.stringify(scheduleStore.scheduledDays)}, eom: ${scheduleStore.includeEndOfMonth})`
-    );
+    lastCloudHydrateAt = Date.now();
+    if (isFirstBootHydration) {
+      console.log(
+        `[CloudStore] Hydrated from Google Apps Script (${scheduleStore.recipients.length} recipients, days: ${JSON.stringify(scheduleStore.scheduledDays)}, eom: ${scheduleStore.includeEndOfMonth}, logs: ${scheduleStore.sentLogs.length})`
+      );
+    }
   } catch (err) {
     console.warn('[CloudStore] Hydration error:', err instanceof Error ? err.message : String(err));
   } finally {
@@ -609,8 +678,12 @@ async function hydrateFromCloudStore(): Promise<void> {
   }
 }
 
-function ensureCloudHydrated(): Promise<void> {
-  if (cloudHydratedOnce || !getCloudStoreUrl()) {
+function ensureCloudHydrated(forceRefresh: boolean = false): Promise<void> {
+  if (!getCloudStoreUrl()) {
+    return Promise.resolve();
+  }
+  const isStale = Date.now() - lastCloudHydrateAt >= CLOUD_REFRESH_TTL_MS;
+  if (cloudHydratedOnce && !forceRefresh && !isStale) {
     return Promise.resolve();
   }
   if (!cloudHydrationPromise) {
@@ -1118,7 +1191,15 @@ async function buildMonthlyB10Payload(year: number, month: number) {
 
   const daysInMonth = new Date(year, month, 0).getDate();
   const dailySchedule: DailyScheduleItem[] = [];
+  const firstDayIso = `${year}-${String(month).padStart(2, '0')}-01`;
   let previousDayPrice: number | null = null;
+  for (const change of sortedChanges) {
+    if (change.isoDate < firstDayIso) {
+      previousDayPrice = change.price;
+    } else {
+      break;
+    }
+  }
 
   for (let day = 1; day <= daysInMonth; day++) {
     const dayStr = String(day).padStart(2, '0');
@@ -1136,9 +1217,9 @@ async function buildMonthlyB10Payload(year: number, month: number) {
     }
 
     const effectivePrice = activeChange ? activeChange.price : effectiveLiveBoard.b10Price;
-    const isChangeDay = sortedChanges.some((c) => c.isoDate === isoDate);
     const priceDelta =
       previousDayPrice !== null ? Number((effectivePrice - previousDayPrice).toFixed(2)) : 0;
+    const isChangeDay = Math.abs(priceDelta) >= 0.005;
 
     previousDayPrice = effectivePrice;
 
@@ -1155,12 +1236,20 @@ async function buildMonthlyB10Payload(year: number, month: number) {
     });
   }
 
+  // Include the last price point from the prior year (before Jan 1) so January's first change computes accurate priceDelta
+  const priorYearLastPoint = [...sortedChanges]
+    .reverse()
+    .find((c) => c.isoDate < `${year}-01-01`);
+  const yearPriceChanges = sortedChanges.filter((c) => c.isoDate.startsWith(`${year}-`));
+
   return {
     todayIso,
     year,
     month,
     liveBoard: effectiveLiveBoard,
-    priceChanges: sortedChanges.filter((c) => c.isoDate.startsWith(`${year}-`)),
+    priceChanges: priorYearLastPoint
+      ? [priorYearLastPoint, ...yearPriceChanges]
+      : yearPriceChanges,
     dailySchedule,
   };
 }
