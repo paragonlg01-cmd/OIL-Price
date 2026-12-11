@@ -2005,6 +2005,30 @@ function doGet(e) {
 }
 
 // Render เรียก POST ทุกครั้งที่คุณแก้หน้าเว็บ (เปลี่ยนวัน/เพิ่ม-ลดคน/ส่งเมล)
+// รวม (Merge) ประวัติการส่ง sentLogs เสมอ เพื่อป้องกันไม่ให้ลบประวัติที่ Apps Script ส่งออกไปก่อนหน้า
+function mergeSentLogsSafe_(incomingLogs, existingLogs) {
+  const byKey = {};
+  const combined = [].concat(Array.isArray(incomingLogs) ? incomingLogs : [], Array.isArray(existingLogs) ? existingLogs : []);
+  combined.forEach(function(l) {
+    if (!l || !l.isoDateBangkok) return;
+    const key = l.isoDateBangkok + "#rev" + Number(l.revision || 0);
+    if (!byKey[key]) {
+      byKey[key] = l;
+    } else {
+      const aLen = Array.isArray(byKey[key].recipients) ? byKey[key].recipients.length : 0;
+      const bLen = Array.isArray(l.recipients) ? l.recipients.length : 0;
+      if (bLen > aLen) byKey[key] = l;
+    }
+  });
+  return Object.keys(byKey).map(function(k) { return byKey[k]; }).sort(function(a, b) {
+    const cmp = String(b.isoDateBangkok || "").localeCompare(String(a.isoDateBangkok || ""));
+    if (cmp !== 0) return cmp;
+    const revCmp = Number(b.revision || 0) - Number(a.revision || 0);
+    if (revCmp !== 0) return revCmp;
+    return String(b.sentAt || "").localeCompare(String(a.sentAt || ""));
+  }).slice(0, 60);
+}
+
 function doPost(e) {
   try {
     const raw = e && e.postData && e.postData.contents ? e.postData.contents : "{}";
@@ -2019,7 +2043,13 @@ function doPost(e) {
     if (!body || !body.store || typeof body.store !== "object") {
       return jsonResponse_({ success: false, error: "Invalid store payload" });
     }
-    saveCloudStore_(body.store);
+    const existing = loadCloudStore_() || {};
+    const storeToSave = Object.assign({}, existing, body.store);
+    storeToSave.sentLogs = mergeSentLogsSafe_(body.store.sentLogs, existing.sentLogs);
+    if (storeToSave.sentLogs.length > 0) {
+      storeToSave.lastSentDateBangkok = storeToSave.sentLogs[0].isoDateBangkok;
+    }
+    saveCloudStore_(storeToSave);
     return jsonResponse_({ success: true, savedAt: new Date().toISOString() });
   } catch (err) {
     return jsonResponse_({ success: false, error: String(err) });
@@ -2625,7 +2655,7 @@ function sendPttB10SheetDirectly(year, month, todayDay, todayIso, props, liveOpt
       const filtered = prevLogs.filter(function(l) {
         return !(l && l.isoDateBangkok === todayIso && Number(l.revision || 0) === revisionNum);
       });
-      existingCloud.sentLogs = [directLog].concat(filtered).slice(0, 30);
+      existingCloud.sentLogs = [directLog].concat(filtered).slice(0, 60);
       existingCloud.lastSentDateBangkok = todayIso;
       existingCloud.updatedAt = Math.max((existingCloud.updatedAt || 0) + 1, Date.now());
       saveCloudStore_(existingCloud);
@@ -2634,15 +2664,22 @@ function sendPttB10SheetDirectly(year, month, todayDay, todayIso, props, liveOpt
 
   Logger.log("ส่งอีเมลสำเร็จไปยัง: " + targetRecipients.join(", ") + " (ราคา B10: " + liveB10Price.toFixed(2) + " บาท" + revSuffix + ")");
 
-  // บันทึกประวัติส่งเมลกลับมายังหน้าเว็บ Dashboard
-  try {
-    UrlFetchApp.fetch(CONFIG.LOG_URL || CONFIG.WAKE_UP_URL.replace("/api/cron-wake", "/api/log-sent-email"), {
-      method: "post",
-      contentType: "application/json",
-      payload: JSON.stringify(directLog),
-      muteHttpExceptions: true
-    });
-  } catch (e) {}
+  // บันทึกประวัติส่งเมลกลับมายังหน้าเว็บ Dashboard (ลองซ้ำสูงสุด 3 รอบ เผื่อ Render กำลังตื่น)
+  const logUrl = CONFIG.LOG_URL || CONFIG.WAKE_UP_URL.replace("/api/cron-wake", "/api/log-sent-email");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const logRes = UrlFetchApp.fetch(logUrl, {
+        method: "post",
+        contentType: "application/json",
+        payload: JSON.stringify(directLog),
+        muteHttpExceptions: true
+      });
+      if (logRes.getResponseCode() >= 200 && logRes.getResponseCode() < 300) {
+        break;
+      }
+    } catch (e) {}
+    if (attempt < 2) Utilities.sleep(10000);
+  }
 }
 
 /**
