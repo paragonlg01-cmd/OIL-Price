@@ -348,6 +348,40 @@ export default function App() {
     return { count: values.length, min, max, avg, latest };
   }, [displayRows, data]);
 
+  // Price adjustment rounds strictly for the selected month & year (excluding gasohol-only dates where B10 price didn't change)
+  const monthlyPriceChanges = useMemo(() => {
+    if (!data?.priceChanges || data.priceChanges.length === 0) return [];
+    const monthPrefix = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}-`;
+    const chronological = [...data.priceChanges].sort((a, b) =>
+      a.isoDate.localeCompare(b.isoDate)
+    );
+
+    const results: Array<PriceChangePoint & { diff: number; effectiveTimeStr: string }> = [];
+    let prevPrice: number | null = null;
+    for (const change of chronological) {
+      const diff =
+        prevPrice !== null ? Number((change.price - prevPrice).toFixed(2)) : 0;
+      const isRealChange = prevPrice !== null && Math.abs(diff) >= 0.005;
+      prevPrice = change.price;
+
+      if (change.isoDate.startsWith(monthPrefix) && isRealChange) {
+        const timeMatch = String(change.priceDateRaw || '').match(/[T\s](\d{2}:\d{2})/);
+        results.push({
+          ...change,
+          diff,
+          effectiveTimeStr: timeMatch ? timeMatch[1] : '05:00',
+        });
+      }
+    }
+
+    return results.reverse();
+  }, [data?.priceChanges, selectedYear, selectedMonth]);
+
+  const selectedMonthThaiName = useMemo(() => {
+    const found = THAI_MONTHS.find((m) => m.value === selectedMonth);
+    return found ? found.label.split(' ')[0] : String(selectedMonth).padStart(2, '0');
+  }, [selectedMonth]);
+
   const buildExcelHtmlString = useCallback(() => {
     const rowsHtml = displayRows
       .map(
@@ -1248,7 +1282,7 @@ export default function App() {
               </div>
             </section>
 
-            {/* Price Adjustment Timeline for Diesel B10 */}
+            {/* Price Adjustment Timeline for Diesel B10 (Strictly Per Selected Month) */}
             <section
               id="price-history"
               className="bg-white border border-slate-200 rounded-xl p-5"
@@ -1257,58 +1291,65 @@ export default function App() {
                 <div>
                   <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
                     <TrendingUp className="w-4 h-4 text-[#1D3C85]" />
-                    <span>รอบการปรับราคาดีเซล B10 ({selectedYear})</span>
+                    <span>
+                      รอบการปรับราคาดีเซล B10 ({selectedMonthThaiName} {selectedYear})
+                    </span>
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    มีผลบังคับใช้เวลา 05:00 น. ของวันที่ประกาศ
+                    แสดงเฉพาะรอบปรับราคาในเดือนที่เลือก (พ.ศ. {selectedYear + 543}) —{' '}
+                    {monthlyPriceChanges.length} รอบ
                   </p>
                 </div>
               </div>
 
               <div className="mt-3 divide-y divide-slate-100 max-h-[320px] overflow-y-auto">
-                {data?.priceChanges && data.priceChanges.length > 0 ? (
-                  [...data.priceChanges]
-                    .reverse()
-                    .slice(0, 12)
-                    .map((change, idx, arr) => {
-                      const prev = arr[idx + 1];
-                      const diff = prev ? Number((change.price - prev.price).toFixed(2)) : 0;
-                      const [y, m, d] = change.isoDate.split('-');
-                      return (
-                        <div
-                          key={change.isoDate}
-                          className="py-2.5 flex items-center justify-between text-xs sm:text-sm"
-                        >
-                          <div className="flex items-center gap-2.5">
-                            <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                            <div>
-                              <span className="font-medium text-slate-900 tabular-nums">
-                                {d}/{m}/{y}
-                              </span>
-                              <span className="text-slate-400 mx-1.5">·</span>
-                              <span className="text-xs text-slate-500">05:00 น.</span>
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-3 tabular-nums font-mono">
-                            {diff !== 0 && (
-                              <span
-                                className={`text-xs font-medium ${
-                                  diff > 0 ? 'text-red-600' : 'text-emerald-600'
-                                }`}
-                              >
-                                {diff > 0 ? `+${diff.toFixed(2)}` : diff.toFixed(2)}
-                              </span>
-                            )}
-                            <span className="font-bold text-slate-900 text-sm">
-                              {change.price.toFixed(2)}
+                {loading && !data ? (
+                  <div className="py-6 text-center text-xs text-slate-500">
+                    กำลังโหลดประวัติการปรับราคา...
+                  </div>
+                ) : monthlyPriceChanges.length > 0 ? (
+                  monthlyPriceChanges.map((change) => {
+                    const [y, m, d] = change.isoDate.split('-');
+                    return (
+                      <div
+                        key={`${change.isoDate}-${change.effectiveTimeStr}`}
+                        className="py-2.5 flex items-center justify-between text-xs sm:text-sm"
+                      >
+                        <div className="flex items-center gap-2.5">
+                          <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <div>
+                            <span className="font-medium text-slate-900 tabular-nums">
+                              {d}/{m}/{y}
+                            </span>
+                            <span className="text-slate-400 mx-1.5">·</span>
+                            <span className="text-xs text-slate-500">
+                              {change.effectiveTimeStr} น.
                             </span>
                           </div>
                         </div>
-                      );
-                    })
+                        <div className="flex items-center gap-3 tabular-nums font-mono">
+                          {change.diff !== 0 && (
+                            <span
+                              className={`text-xs font-medium ${
+                                change.diff > 0 ? 'text-red-600' : 'text-emerald-600'
+                              }`}
+                            >
+                              {change.diff > 0
+                                ? `+${change.diff.toFixed(2)}`
+                                : change.diff.toFixed(2)}
+                            </span>
+                          )}
+                          <span className="font-bold text-slate-900 text-sm">
+                            {change.price.toFixed(2)}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })
                 ) : (
-                  <div className="py-6 text-center text-xs text-slate-500">
-                    กำลังโหลดประวัติการปรับราคา...
+                  <div className="py-5 px-3 text-center text-xs text-slate-500 bg-slate-50 rounded-lg border border-slate-200/70">
+                    เดือน {selectedMonthThaiName} {selectedYear} (พ.ศ. {selectedYear + 543}) ยังไม่มีการปรับราคาดีเซล B10
+                    {stats.latest > 0 ? ` (คงราคาเดิม ${stats.latest.toFixed(2)} บาท/ลิตร)` : ''}
                   </div>
                 )}
               </div>
