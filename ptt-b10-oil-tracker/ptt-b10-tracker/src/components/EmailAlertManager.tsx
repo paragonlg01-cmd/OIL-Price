@@ -2572,7 +2572,9 @@ function sendPttB10SheetDirectly(year, month, todayDay, todayIso, props, liveOpt
 
     const override = targetOverrides && targetOverrides[iso];
     let isPopulated = iso <= todayIso;
-    if (override && override.forceBlank === true) {
+    if (iso > todayIso) {
+      isPopulated = false;
+    } else if (override && override.forceBlank === true) {
       isPopulated = false;
     } else if (override && (override.forceBlank === false || override.b10 !== undefined || override.ev !== undefined)) {
       isPopulated = true;
