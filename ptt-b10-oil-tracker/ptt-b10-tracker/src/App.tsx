@@ -142,6 +142,8 @@ export default function App() {
     isoDate: string;
     field: 'b10' | 'ev';
     value: string;
+    initialValue: string;
+    defaultValue: string;
   } | null>(null);
 
   const [serverTunnelUrl, setServerTunnelUrl] = useState<string>('');
@@ -307,7 +309,10 @@ export default function App() {
 
       let isRowPopulated = !row.isFuture;
 
-      if (override?.forceBlank === true) {
+      if (row.isFuture) {
+        // Never display prices for dates that have not arrived yet
+        isRowPopulated = false;
+      } else if (override?.forceBlank === true) {
         isRowPopulated = false;
       } else if (override?.forceBlank === false || override?.b10 !== undefined || override?.ev !== undefined) {
         isRowPopulated = true;
@@ -524,11 +529,17 @@ export default function App() {
 
   const commitCellEdit = () => {
     if (!editingCell) return;
-    const { isoDate, field, value } = editingCell;
+    const { isoDate, field, value, initialValue, defaultValue } = editingCell;
     const trimmed = value.trim();
 
+    // If user simply clicked a cell and clicked away without changing the value, do NOT write an override
+    if (trimmed === initialValue.trim()) {
+      setEditingCell(null);
+      return;
+    }
+
     setCustomOverrides((prev) => {
-      const existing = prev[isoDate] || {};
+      const existing = { ...(prev[isoDate] || {}) };
       let nextMap: Record<string, { b10?: string; ev?: string; forceBlank?: boolean }>;
       if (trimmed === '') {
         nextMap = {
@@ -538,14 +549,25 @@ export default function App() {
       } else {
         const num = parseFloat(trimmed);
         const formatted = Number.isNaN(num) ? trimmed : num.toFixed(2);
-        nextMap = {
-          ...prev,
-          [isoDate]: {
-            ...existing,
-            forceBlank: false,
-            [field]: formatted,
-          },
-        };
+        if (formatted === defaultValue) {
+          delete existing[field];
+          delete existing.forceBlank;
+          nextMap = { ...prev };
+          if (existing.b10 === undefined && existing.ev === undefined) {
+            delete nextMap[isoDate];
+          } else {
+            nextMap[isoDate] = existing;
+          }
+        } else {
+          nextMap = {
+            ...prev,
+            [isoDate]: {
+              ...existing,
+              forceBlank: false,
+              [field]: formatted,
+            },
+          };
+        }
       }
       syncCellOverridesToServer(nextMap);
       return nextMap;
@@ -1125,23 +1147,31 @@ export default function App() {
                               {/* Column 2: Fuel price B10 PTT */}
                               <td
                                 onClick={() => {
+                                  if (row.isFuture) return;
                                   if (!isEditingB10) {
+                                    const currentVal = row.b10Display;
                                     setEditingCell({
                                       isoDate: row.isoDate,
                                       field: 'b10',
-                                      value: row.b10Display || row.b10Price.toFixed(2),
+                                      value: currentVal,
+                                      initialValue: currentVal,
+                                      defaultValue: row.b10Price.toFixed(2),
                                     });
                                   }
                                 }}
-                                className="text-center font-bold text-black tabular-nums px-2 cursor-pointer"
+                                className={`text-center font-bold text-black tabular-nums px-2 ${
+                                  row.isFuture ? 'cursor-default' : 'cursor-pointer'
+                                }`}
                                 title={
-                                  row.isChangeDay
-                                    ? `ปรับราคาเมื่อ ${row.effectiveFrom} (${
-                                        row.priceDelta > 0
-                                          ? `+${row.priceDelta.toFixed(2)}`
-                                          : row.priceDelta.toFixed(2)
-                                      })`
-                                    : 'คลิกเพื่อแก้ไขราคา'
+                                  row.isFuture
+                                    ? 'วันที่ยังไม่ถึง — ระบบจะแสดงราคาอัตโนมัติเมื่อถึงวัน'
+                                    : row.isChangeDay
+                                      ? `ปรับราคาเมื่อ ${row.effectiveFrom} (${
+                                          row.priceDelta > 0
+                                            ? `+${row.priceDelta.toFixed(2)}`
+                                            : row.priceDelta.toFixed(2)
+                                        })`
+                                      : 'คลิกเพื่อแก้ไขราคา'
                                 }
                               >
                                 {isEditingB10 ? (
@@ -1167,16 +1197,26 @@ export default function App() {
                               {/* Column 3: EV price */}
                               <td
                                 onClick={() => {
+                                  if (row.isFuture) return;
                                   if (!isEditingEv) {
+                                    const currentVal = row.evDisplay;
                                     setEditingCell({
                                       isoDate: row.isoDate,
                                       field: 'ev',
-                                      value: row.evDisplay || formattedDefaultEv,
+                                      value: currentVal,
+                                      initialValue: currentVal,
+                                      defaultValue: formattedDefaultEv,
                                     });
                                   }
                                 }}
-                                className="text-center font-bold text-black tabular-nums px-2 cursor-pointer"
-                                title="คลิกเพื่อแก้ไข EV price"
+                                className={`text-center font-bold text-black tabular-nums px-2 ${
+                                  row.isFuture ? 'cursor-default' : 'cursor-pointer'
+                                }`}
+                                title={
+                                  row.isFuture
+                                    ? 'วันที่ยังไม่ถึง — ระบบจะแสดงราคาอัตโนมัติเมื่อถึงวัน'
+                                    : 'คลิกเพื่อแก้ไข EV price'
+                                }
                               >
                                 {isEditingEv ? (
                                   <input
