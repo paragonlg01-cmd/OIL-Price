@@ -1254,6 +1254,23 @@ async function buildMonthlyB10Payload(year: number, month: number) {
   };
 }
 
+function sanitizeOverridesNoFuture(
+  overrides: Record<string, { b10?: string; ev?: string; forceBlank?: boolean }> | undefined | null
+): Record<string, { b10?: string; ev?: string; forceBlank?: boolean }> {
+  if (!overrides || typeof overrides !== 'object') return {};
+  const todayIso = getThailandTodayIso();
+  const cleaned: Record<string, { b10?: string; ev?: string; forceBlank?: boolean }> = {};
+  for (const [isoDate, entry] of Object.entries(overrides)) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) continue;
+    // Never allow future dates to be populated via overrides
+    if (isoDate > todayIso) continue;
+    if (entry && typeof entry === 'object') {
+      cleaned[isoDate] = entry;
+    }
+  }
+  return cleaned;
+}
+
 function buildServerEmailHtml(
   dailySchedule: DailyScheduleItem[],
   effectiveText: string,
@@ -1268,7 +1285,9 @@ function buildServerEmailHtml(
     .map((row) => {
       const override = customOverrides[row.isoDate];
       let isPopulated = !row.isFuture;
-      if (override?.forceBlank === true) {
+      if (row.isFuture) {
+        isPopulated = false;
+      } else if (override?.forceBlank === true) {
         isPopulated = false;
       } else if (
         override?.forceBlank === false ||
@@ -2006,7 +2025,9 @@ async function startServer() {
         .map((row) => {
           const ov = overrides[row.isoDate];
           let isPopulated = !row.isFuture;
-          if (ov?.forceBlank === true) {
+          if (row.isFuture) {
+            isPopulated = false;
+          } else if (ov?.forceBlank === true) {
             isPopulated = false;
           } else if (ov?.forceBlank === false || ov?.b10 !== undefined || ov?.ev !== undefined) {
             isPopulated = true;
@@ -2447,7 +2468,7 @@ async function startServer() {
       ...(body.updateOverrides === true &&
       body.customOverrides &&
       typeof body.customOverrides === 'object'
-        ? { customOverrides: body.customOverrides }
+        ? { customOverrides: sanitizeOverridesNoFuture(body.customOverrides) }
         : {}),
       sentLogs: mergedSentLogs,
       sentDateLocks: mergedDateLocks,
@@ -2519,7 +2540,7 @@ async function startServer() {
     if (body.customOverrides && typeof body.customOverrides === 'object') {
       scheduleStore = {
         ...scheduleStore,
-        customOverrides: body.customOverrides,
+        customOverrides: sanitizeOverridesNoFuture(body.customOverrides),
         updatedAt: Math.max((scheduleStore.updatedAt || 0) + 1, Date.now()),
       };
     }
